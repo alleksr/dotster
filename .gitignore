@@ -1,0 +1,13 @@
+.DS_Store
+__MACOSX/
+**/build/
+**/bin/
+**/obj/
+*.app/
+*.exe
+*.zip
+*.log
+.env
+.env.*
+state.json
+state.lock
