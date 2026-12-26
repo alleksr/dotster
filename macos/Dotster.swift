@@ -1,0 +1,462 @@
+import SwiftUI
+import AppKit
+import Darwin
+
+// Dotster edition: independent local data, no network services or process launchers.
+struct DotsterTask: Codable, Identifiable, Equatable {
+    let id: String
+    var title: String
+    var status: String
+    var progress: Int?
+    var detail: String
+    var tool: String
+    var project: String?
+    var resume: String?
+    var etaSeconds: Int?
+    let created: Date
+    var updated: Date
+    var done: Bool { status == "complete" || status == "cancelled" }
+    var running: Bool { status == "running" }
+    var label: String {
+        switch status {
+        case "running": return "В работе"
+        case "queued": return "В очереди"
+        case "review": return "На проверке"
+        case "waiting": return "Жду ответа"
+        case "blocked": return "Заблокировано"
+        case "deferred": return "Отложено"
+        case "failed": return "Ошибка"
+        case "complete": return "Готово"
+        case "cancelled": return "Отменено"
+        default: return "Статус неизвестен"
+        }
+    }
+}
+struct DotsterProject: Codable, Identifiable, Equatable {
+    let id: String; var title: String; var detail: String; var updated: Date
+}
+struct DotsterState: Codable, Equatable {
+    var schema = 1
+    var tasks: [String:DotsterTask] = [:]
+    var projects: [String:DotsterProject] = [:]
+}
+struct DotsterError: Error, LocalizedError {
+    let text: String
+    var errorDescription: String? { text }
+}
+final class DotsterStore {
+    let directory: URL
+    private var stateURL: URL { directory.appendingPathComponent("state.json") }
+    private var lockURL: URL { directory.appendingPathComponent("state.lock") }
+    init(directory: URL? = nil) throws {
+        if let directory { self.directory = directory }
+        else {
+            guard let support=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first else {
+                throw DotsterError(text:"Не найдена папка Application Support")
+            }
+            self.directory=support.appendingPathComponent("Dotster",isDirectory:true)
+        }
+        try FileManager.default.createDirectory(at:self.directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        var info=stat()
+        guard lstat(self.directory.path,&info)==0, (info.st_mode & S_IFMT)==S_IFDIR, info.st_uid==getuid(),
+              (info.st_mode & 0o077)==0 else {
+            throw DotsterError(text:"Небезопасные права папки данных; ожидается личная папка владельца с режимом 700")
+        }
+        try withLock {
+            var current=stat()
+            if lstat(stateURL.path,&current)==0 { _=try readUnlocked() }
+            else if errno==ENOENT{try writeUnlocked(DotsterState())}
+            else{throw DotsterError(text:"Не удалось проверить локальное состояние")}
+        }
+    }
+    private func withLock<T>(_ body:() throws -> T) throws -> T {
+        let fd=open(lockURL.path,O_CREAT|O_RDWR|O_NOFOLLOW,mode_t(0o600))
+        guard fd>=0 else { throw DotsterError(text:"Не удалось открыть локальную блокировку") }
+        defer { close(fd) }
+        var info=stat()
+        guard fstat(fd,&info)==0,(info.st_mode&S_IFMT)==S_IFREG,info.st_uid==getuid(),(info.st_mode&0o077)==0,
+              flock(fd,LOCK_EX)==0 else { throw DotsterError(text:"Небезопасная блокировка данных") }
+        defer { flock(fd,LOCK_UN) }
+        return try body()
+    }
+    private func readUnlocked() throws -> DotsterState {
+        var info=stat()
+        guard lstat(stateURL.path,&info)==0,(info.st_mode&S_IFMT)==S_IFREG,info.st_uid==getuid(),(info.st_mode&0o077)==0,
+              info.st_size<=20_000_000 else { throw DotsterError(text:"Небезопасный или слишком большой файл состояния") }
+        return try JSONDecoder().decode(DotsterState.self,from:Data(contentsOf:stateURL))
+    }
+    private func writeUnlocked(_ state:DotsterState) throws {
+        let encoder=JSONEncoder();encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
+        let bytes=try encoder.encode(state)
+        guard bytes.count<=20_000_000 else { throw DotsterError(text:"Достигнут предел локальной базы") }
+        try bytes.write(to:stateURL,options:.atomic)
+        guard chmod(stateURL.path,0o600)==0 else { throw DotsterError(text:"Не удалось защитить файл состояния") }
+    }
+    func read() throws -> DotsterState { try withLock { try readUnlocked() } }
+    func change(_ update:(inout DotsterState)throws->Void) throws {
+        try withLock { var state=try readUnlocked();try update(&state);try writeUnlocked(state) }
+    }
+}
+let acceptedStatuses:Set<String>=["running","queued","review","waiting","blocked","deferred","failed","complete","cancelled","unknown"]
+func validIdentifier(_ text:String)->Bool { text.range(of:"^[A-Za-z0-9._-]{1,80}$",options:.regularExpression) != nil }
+func checked(_ text:String,limit:Int) throws -> String {
+    guard !text.isEmpty,text.count<=limit else { throw DotsterError(text:"Пустое или слишком длинное значение") }
+    return text
+}
+func parseOptions(_ words:ArraySlice<String>,allowed:Set<String>)throws->[String:String]{
+    let words=Array(words);var result:[String:String]=[:];var i=0
+    while i<words.count {
+        let key=words[i]
+        guard allowed.contains(key),result[key]==nil,i+1<words.count else { throw DotsterError(text:"Неизвестный или неполный параметр: "+key) }
+        result[key]=words[i+1];i+=2
+    }
+    return result
+}
+let cliHelp="""
+Dotster — локальный CLI (вызов: исполняемый файл --cli ...)
+  bootstrap
+  show
+  task ID "Название" STATUS [--progress 0..100] [--detail "Этап"] [--tool "Приложение"] [--project ID] [--resume-prompt "Продолжение"] [--eta-seconds N]
+  project ID "Название" [--detail "Описание"]
+  self-test
+STATUS: running, queued, review, waiting, blocked, deferred, failed, complete, cancelled, unknown
+Процент без --progress сохраняется. Для явного сброса: --progress unknown.
+"""
+@discardableResult
+func runDotsterCLI(_ args:[String],store:DotsterStore) throws -> String {
+    guard let command=args.first else {return cliHelp}
+    switch command {
+    case "bootstrap": guard args.count==1 else{throw DotsterError(text:cliHelp)};return "Локальная база готова."
+    case "show":
+        guard args.count==1 else{throw DotsterError(text:cliHelp)}
+        let e=JSONEncoder();e.outputFormatting=[.prettyPrinted,.sortedKeys];e.dateEncodingStrategy = .iso8601
+        return String(decoding:try e.encode(store.read()),as:UTF8.self)
+    case "task":
+        guard args.count>=4,validIdentifier(args[1]),acceptedStatuses.contains(args[3]) else{throw DotsterError(text:cliHelp)}
+        let id=args[1],title=try checked(args[2],limit:200),status=args[3]
+        let opt=try parseOptions(args.dropFirst(4),allowed:["--progress","--detail","--tool","--system","--project","--resume-prompt","--eta-seconds"])
+        guard opt["--tool"]==nil || opt["--system"]==nil else{throw DotsterError(text:"Укажите --tool или --system, не оба")}
+        var progress:Int?=nil;let hasProgress=opt["--progress"] != nil
+        if let value=opt["--progress"],value != "unknown" {
+            guard let n=Int(value),(0...100).contains(n) else{throw DotsterError(text:"Прогресс должен быть от 0 до 100 либо unknown")}
+            guard status=="complete" || n<100 else{throw DotsterError(text:"100% допускается только при статусе complete")}
+            progress=n
+        }
+        var eta:Int?=nil
+        if let value=opt["--eta-seconds"] {
+            guard let n=Int(value),(0...604800).contains(n) else{throw DotsterError(text:"Оценка времени: 0...604800 секунд")};eta=n==0 ? nil:n
+        }
+        if let project=opt["--project"], !validIdentifier(project){throw DotsterError(text:"Некорректный ID проекта")}
+        try store.change {state in
+            if let project=opt["--project"],state.projects[project]==nil{throw DotsterError(text:"Сначала создайте проект")}
+            let now=Date()
+            var t=state.tasks[id] ?? DotsterTask(id:id,title:title,status:status,progress:nil,detail:"",tool:"",project:nil,resume:nil,etaSeconds:nil,created:now,updated:now)
+            let wasComplete=t.status=="complete"
+            t.title=title;t.status=status;t.updated=now
+            if status=="complete"{t.progress=100;t.etaSeconds=nil}
+            else if hasProgress{t.progress=progress}
+            else if wasComplete || t.progress==100{t.progress=nil}
+            if let d=opt["--detail"] {t.detail=String(d.prefix(4000))}
+            if let tool=opt["--tool"] ?? opt["--system"] {t.tool=String(tool.prefix(80))}
+            if let project=opt["--project"] {t.project=project}
+            if let resume=opt["--resume-prompt"] {t.resume=String(resume.prefix(4000))}
+            if opt["--eta-seconds"] != nil && status != "complete" {t.etaSeconds=eta}
+            state.tasks[id]=t
+        }
+        return "Обновлено: "+id+" · "+status
+    case "project":
+        guard args.count>=3,validIdentifier(args[1]) else{throw DotsterError(text:cliHelp)}
+        let id=args[1],title=try checked(args[2],limit:200)
+        let opt=try parseOptions(args.dropFirst(3),allowed:["--detail"])
+        try store.change{state in
+            let detail=opt["--detail"] ?? state.projects[id]?.detail ?? ""
+            state.projects[id]=DotsterProject(id:id,title:title,detail:String(detail.prefix(4000)),updated:Date())
+        }
+        return "Проект обновлён: "+id
+    default:throw DotsterError(text:cliHelp)
+    }
+}
+func dotsterSelfTest() throws -> String {
+    let base=FileManager.default.temporaryDirectory.appendingPathComponent("dotster-test-"+UUID().uuidString,isDirectory:true)
+    try FileManager.default.createDirectory(at:base,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+    defer{try? FileManager.default.removeItem(at:base)}
+    let a=try DotsterStore(directory:base.appendingPathComponent("A")),b=try DotsterStore(directory:base.appendingPathComponent("B"))
+    guard try a.read()==DotsterState(),try b.read()==DotsterState() else{throw DotsterError(text:"Новая база не пустая")}
+    _=try runDotsterCLI(["project","test","Тестовый проект","--detail","Изоляция"],store:a)
+    _=try runDotsterCLI(["task","test","Тест","running","--progress","25","--project","test"],store:a)
+    _=try runDotsterCLI(["task","test","Тест","running","--detail","Обновление"],store:a)
+    guard try a.read().tasks["test"]?.progress==25,try b.read()==DotsterState() else{throw DotsterError(text:"Проверка изоляции или процента не прошла")}
+    _=try runDotsterCLI(["task","test","Тест","review"],store:a)
+    _=try runDotsterCLI(["task","test","Тест","complete"],store:a)
+    guard try a.read().tasks["test"]?.progress==100 else{throw DotsterError(text:"Проверка завершения не прошла")}
+    _=try runDotsterCLI(["task","test","Тест","running","--progress","unknown"],store:a)
+    guard try a.read().tasks["test"]?.progress==nil,try b.read()==DotsterState() else{throw DotsterError(text:"Проверка сброса или изоляции не прошла")}
+    for name in ["A","B"] { let dir=base.appendingPathComponent(name);var info=stat()
+        guard lstat(dir.path,&info)==0,(info.st_mode&0o777)==0o700 else{throw DotsterError(text:"Права директории")}
+        for f in ["state.json","state.lock"] {guard lstat(dir.appendingPathComponent(f).path,&info)==0,(info.st_mode&0o777)==0o600 else{throw DotsterError(text:"Права файла")}}
+    }
+    return "PASS: две пустые независимые базы; проект; создание, обновление и завершение задачи; сохранение/сброс прогресса; права 700/600."
+}
+
+private let studioBackground=Color(red:0.11,green:0.12,blue:0.15)
+private let studioSurface=Color(red:0.17,green:0.18,blue:0.22)
+private let studioAccent=Color(red:0.65,green:0.49,blue:0.83)
+private let studioWire=Color(red:0.43,green:0.78,blue:0.68)
+private let studioReview=Color(red:0.48,green:0.86,blue:0.76)
+private let studioWait=Color(red:0.84,green:0.67,blue:0.42)
+private let studioInk=Color(red:0.91,green:0.92,blue:0.96)
+private let studioGrey=Color(red:0.65,green:0.67,blue:0.73)
+struct DotsterHex:Shape {
+    func path(in r:CGRect)->Path {
+        let points=[CGPoint(x:0.49,y:0.03),CGPoint(x:0.91,y:0.24),CGPoint(x:0.96,y:0.67),CGPoint(x:0.52,y:0.96),CGPoint(x:0.08,y:0.75),CGPoint(x:0.06,y:0.32)].map{CGPoint(x:$0.x*r.width,y:$0.y*r.height)}
+        func lerp(_ a:CGPoint,_ b:CGPoint,_ f:CGFloat)->CGPoint{CGPoint(x:a.x+(b.x-a.x)*f,y:a.y+(b.y-a.y)*f)}
+        var p=Path();p.move(to:lerp(points[0],points[5],0.25))
+        for i in 0..<points.count{let v=points[i],n=points[(i+1)%points.count],q=points[(i+points.count-1)%points.count]
+            if i>0{p.addLine(to:lerp(v,q,0.25))};p.addQuadCurve(to:lerp(v,n,0.25),control:v)}
+        p.closeSubpath();return p
+    }
+}
+struct DotsterAvatar:View {
+    let size:CGFloat
+    var body:some View {
+        DotsterHex().fill(studioAccent).overlay(
+            HStack(spacing:size*0.12){Capsule().fill(studioBackground).frame(width:size*0.096,height:size*0.14);Capsule().fill(studioBackground).frame(width:size*0.096,height:size*0.14)}
+        ).frame(width:size,height:size).accessibilityLabel("Dotster")
+    }
+}
+struct StudioStars:View {
+    var body:some View {
+        Canvas{context,size in
+            for i in 0..<120{
+                let x=CGFloat((i*73+19)%997)/997*size.width,y=CGFloat((i*137+71)%991)/991*size.height
+                let radius:CGFloat=i%11==0 ? 1:0.55
+                context.fill(Path(ellipseIn:CGRect(x:x,y:y,width:radius*2,height:radius*2)),with:.color(.white.opacity(i%11==0 ? 0.19:0.065)))
+            }
+        }.accessibilityHidden(true).allowsHitTesting(false)
+    }
+}
+@MainActor final class DotsterModel:ObservableObject {
+    @Published var state=DotsterState()
+    @Published var error:String?
+    private var store:DotsterStore?
+    private var watcher:DispatchSourceFileSystemObject?
+    init(store:DotsterStore? = nil){self.store=store}
+    func start(){
+        guard watcher==nil else{return}
+        do{if store==nil{store=try DotsterStore()};reload()
+            guard let store else{return}
+            let fd=open(store.directory.path,O_EVTONLY)
+            guard fd>=0 else{error="Локальное наблюдение недоступно; обновите вручную";return}
+            let source=DispatchSource.makeFileSystemObjectSource(fileDescriptor:fd,eventMask:[.write,.rename,.delete],queue:.main)
+            source.setEventHandler{[weak self] in self?.reload()};source.setCancelHandler{close(fd)}
+            watcher=source;source.resume()
+        }catch{self.error=error.localizedDescription}
+    }
+    func reload(){do{if let store{state=try store.read();error=nil}}catch{self.error=error.localizedDescription}}
+    deinit{watcher?.cancel()}
+    var tasks:[DotsterTask]{state.tasks.values.sorted{$0.updated>$1.updated}}
+    var active:[DotsterTask]{tasks.filter{!$0.done && $0.status != "deferred"}}
+    var history:[DotsterTask]{tasks.filter{$0.done}}
+    var projects:[DotsterProject]{state.projects.values.sorted{$0.updated>$1.updated}}
+}
+struct DotsterCard:View {
+    let task:DotsterTask
+    let action:()->Void
+    private var edge:Color{task.status=="review" ? studioReview:task.status=="running" ? studioWire:task.status=="failed" ? Color.red:task.status=="unknown" ? studioGrey:studioWait}
+    var body:some View {
+        Button(action:action){
+            VStack(alignment:.leading,spacing:7){
+                HStack{Text(task.label.uppercased()).font(.system(size:10,weight:.semibold)).tracking(0.7).foregroundStyle(edge)
+                    Spacer(minLength:3)
+                    if let p=task.progress{Text("\(p)%").font(.system(size:18,weight:.semibold,design:.rounded)).foregroundStyle(studioInk)}
+                }
+                Text(task.title).font(.system(size:15,weight:.semibold,design:.rounded)).foregroundStyle(studioInk).lineLimit(2)
+                if !task.detail.isEmpty{Text(task.detail).font(.system(size:11)).foregroundStyle(studioGrey).lineLimit(2)}
+                if let p=task.progress{GeometryReader{g in ZStack(alignment:.leading){Capsule().fill(.white.opacity(0.08));Capsule().fill(edge.opacity(0.8)).frame(width:g.size.width*CGFloat(p)/100)}}.frame(height:3)}
+                if !task.tool.isEmpty || task.etaSeconds != nil {
+                    HStack{Text(task.tool.isEmpty ? "":task.tool).lineLimit(1)
+                        Spacer();if let seconds=task.etaSeconds,task.running{Text("≈ \(max(1,seconds/60)) мин")}}
+                    .font(.system(size:10)).foregroundStyle(studioGrey)
+                }
+            }.padding(12)
+             .frame(maxWidth:.infinity,alignment:.leading)
+             .background(task.status=="review" ? Color.clear:studioSurface,in:RoundedRectangle(cornerRadius:13))
+             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(edge.opacity(task.status=="review" ? 0.9:0.18),lineWidth:1))
+        }.buttonStyle(.plain)
+        .accessibilityLabel(task.title+", "+task.label)
+    }
+}
+enum DotsterSheet:Identifiable {
+    case history,projects,task(DotsterTask),deferred
+    var id:String{switch self{case .history:return "history";case .projects:return "projects";case .deferred:return "deferred";case .task(let t):return t.id}}
+}
+struct DotsterPoints:PreferenceKey {
+    static var defaultValue:[String:Anchor<CGPoint>]=[:]
+    static func reduce(value:inout [String:Anchor<CGPoint>],nextValue:()->[String:Anchor<CGPoint>]){
+        value.merge(nextValue(),uniquingKeysWith:{_,new in new})
+    }
+}
+struct DotsterCables:View {
+    let points:[String:Anchor<CGPoint>];let tasks:[DotsterTask]
+    var body:some View {
+        GeometryReader{g in
+            ForEach(tasks){t in
+                if let origin=points[t.running ? "avatar-right":"avatar-left"],let target=points["task-"+t.id]{
+                    let a=g[origin],b=g[target]
+                    if b.y>8 && b.y<g.size.height-8 && (t.running ? b.x>a.x+8 : b.x<a.x-8){
+                        let color=t.running ? studioWire:studioWait
+                        let mid=(a.x+b.x)/2
+                        Path{p in p.move(to:a);p.addCurve(to:b,control1:CGPoint(x:mid,y:a.y),control2:CGPoint(x:mid,y:b.y))}
+                            .stroke(color.opacity(t.running ? 0.8:0.5),style:StrokeStyle(lineWidth:t.running ? 2:1.4,lineCap:.round,dash:t.running ? []:[4,5]))
+                        Circle().fill(color).frame(width:5,height:5).position(b)
+                    }
+                }
+            }
+        }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+struct DotsterStage:View {
+    @ObservedObject var model:DotsterModel
+    @State private var mini=false
+    @State private var previousSize=CGSize(width:900,height:600)
+    @State private var sheet:DotsterSheet?
+    private func toggleMini(){
+        if !mini,let window=NSApp.keyWindow{previousSize=window.contentLayoutRect.size}
+        mini.toggle()
+        DispatchQueue.main.async{if let w=NSApp.keyWindow{w.setContentSize(mini ? NSSize(width:235,height:245):previousSize)}}
+    }
+    private func column(_ rows:[DotsterTask],left:Bool)->some View{
+        ScrollView{VStack(spacing:8){ForEach(rows){t in
+            DotsterCard(task:t){sheet = .task(t)}
+                .transformAnchorPreference(key:DotsterPoints.self,value:left ? .trailing:.leading){v,a in v["task-"+t.id]=a}
+        }}.padding(2)}.scrollIndicators(.hidden)
+    }
+    var body:some View {
+        Group{
+            if mini {
+                VStack(spacing:8){
+                    Button(action:toggleMini){DotsterAvatar(size:100)}.buttonStyle(.plain).help("Развернуть")
+                    Text(model.active.isEmpty ? "В ожидании":model.active.count==1 ? "Одна задача":"Задач: \(model.active.count)").font(.system(size:12,weight:.semibold))
+                    ForEach(Array(model.active.prefix(2))){t in
+                        Text(t.title+(t.progress.map{" · \($0)%"} ?? "")).font(.system(size:10)).lineLimit(1).foregroundStyle(studioGrey)
+                    }
+                }.frame(minWidth:220,minHeight:215).padding(8)
+            }else{
+                VStack(spacing:0){
+                    HStack(spacing:12){
+                        Image(systemName:"desktopcomputer").foregroundStyle(studioAccent)
+                        Text("Dotster").font(.system(size:13,weight:.semibold,design:.rounded))
+                        Text("Локально").font(.system(size:10)).foregroundStyle(studioGrey)
+                        Spacer()
+                        Button{sheet = .projects}label:{Image(systemName:"folder")}.help("Проекты")
+                        Button{sheet = .deferred}label:{Image(systemName:"clock")}.help("Отложенные")
+                        Button{sheet = .history}label:{Image(systemName:"clock.arrow.circlepath")}.help("История")
+                        Button{model.reload()}label:{Image(systemName:"arrow.clockwise")}.help("Обновить")
+                    }.buttonStyle(.plain).padding(14).background(studioSurface)
+                    if let error=model.error{Text(error).font(.caption).foregroundStyle(.orange).padding(6)}
+                    GeometryReader{g in
+                        let size=max(82,min(165,g.size.width*0.21,g.size.height*0.41))
+                        HStack(spacing:18){
+                            column(model.active.filter{!$0.running},left:true).frame(maxWidth:.infinity)
+                            VStack(spacing:12){
+                                Button(action:toggleMini){DotsterAvatar(size:size)}.buttonStyle(.plain).help("Свернуть")
+                                    .transformAnchorPreference(key:DotsterPoints.self,value:.leading){v,a in v["avatar-left"]=a}
+                                    .transformAnchorPreference(key:DotsterPoints.self,value:.trailing){v,a in v["avatar-right"]=a}
+                                Text(model.active.isEmpty ? "В ожидании":model.active.count>1 ? "Задач: \(model.active.count)":"В работе").font(.system(size:13,weight:.medium))
+                                Text("Статусы из локальной базы").font(.system(size:10)).foregroundStyle(studioGrey).multilineTextAlignment(.center)
+                            }.frame(width:size+28)
+                            column(model.active.filter{ $0.running },left:false).frame(maxWidth:.infinity)
+                        }.padding(.horizontal,16).frame(maxHeight:.infinity)
+                            .overlayPreferenceValue(DotsterPoints.self){points in DotsterCables(points:points,tasks:model.active)}
+                    }.background(StudioStars())
+                    HStack{Text("ГОТОВО").font(.system(size:10,weight:.semibold)).tracking(1).foregroundStyle(studioGrey);Spacer();Button("История"){sheet = .history}.font(.system(size:11)).buttonStyle(.plain)}
+                        .padding(.horizontal,16).padding(.top,10)
+                    if !model.history.isEmpty {
+                        ScrollView(.horizontal){HStack(spacing:8){ForEach(Array(model.history.prefix(5))){t in
+                            Button{sheet = .task(t)}label:{HStack{Image(systemName:t.status=="complete" ? "checkmark.circle.fill":"xmark.circle").foregroundStyle(studioWire);Text(t.title).lineLimit(1);if t.status=="complete"{Text("100%").foregroundStyle(studioGrey)}}.font(.system(size:11)).padding(9).background(studioSurface,in:RoundedRectangle(cornerRadius:9))}.buttonStyle(.plain)
+                        }}.padding(.horizontal,16)}.scrollIndicators(.hidden).padding(.vertical,8)
+                    }else{Text("Пока нет завершённых задач").font(.system(size:11)).foregroundStyle(studioGrey).frame(maxWidth:.infinity,alignment:.leading).padding(16)}
+                }.frame(minWidth:650,minHeight:420)
+            }
+        }.foregroundStyle(studioInk).background(studioBackground)
+            .preferredColorScheme(.dark)
+            .onAppear{model.start()}
+            .sheet(item:$sheet){item in DotsterInspector(model:model,sheet:item)}
+    }
+}
+struct DotsterInspector:View {
+    @ObservedObject var model:DotsterModel;let sheet:DotsterSheet
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        VStack(alignment:.leading,spacing:12){
+            HStack{Text(heading).font(.title2.bold());Spacer();Button("Закрыть"){dismiss()}}
+            Divider()
+            ScrollView{
+                switch sheet{
+                case .history: list(model.history,empty:"История пока пуста")
+                case .deferred:list(model.tasks.filter{$0.status=="deferred"},empty:"Нет отложенных задач")
+                case .projects:
+                    if model.projects.isEmpty{Text("Пока нет проектов").foregroundStyle(studioGrey)}
+                    ForEach(model.projects){p in
+                        VStack(alignment:.leading,spacing:8){
+                            Text(p.title).font(.headline)
+                            if !p.detail.isEmpty{Text(p.detail).foregroundStyle(studioGrey).textSelection(.enabled)}
+                            ForEach(model.tasks.filter{$0.project==p.id}){t in Text(t.label+" · "+t.title).font(.caption)}
+                        }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(studioSurface,in:RoundedRectangle(cornerRadius:12))
+                    }
+                case .task(let t):detail(model.state.tasks[t.id] ?? t)
+                }
+            }
+        }.padding(20).frame(minWidth:440,minHeight:330).foregroundStyle(studioInk).background(studioBackground)
+    }
+    private var heading:String{switch sheet{case .history:return "История";case .projects:return "Проекты";case .deferred:return "Отложенные задачи";case .task:return "Задача"}}
+    @ViewBuilder private func list(_ rows:[DotsterTask],empty:String)->some View {
+        if rows.isEmpty{Text(empty).foregroundStyle(studioGrey)}
+        ForEach(rows){t in detail(t).padding(12).frame(maxWidth:.infinity,alignment:.leading).background(studioSurface,in:RoundedRectangle(cornerRadius:10))}
+    }
+    private func detail(_ t:DotsterTask)->some View{
+        VStack(alignment:.leading,spacing:8){
+            Text(t.title).font(.headline).textSelection(.enabled)
+            Text(t.label+(t.progress.map{" · \($0)%"} ?? " · процент неизвестен")).foregroundStyle(studioGrey)
+            if !t.detail.isEmpty{Text(t.detail).textSelection(.enabled)}
+            if !t.tool.isEmpty{Text("Инструмент, указанный исполнителем: "+t.tool).font(.caption).foregroundStyle(studioGrey)}
+            if let resume=t.resume,!resume.isEmpty{Text("Продолжение").font(.caption.bold());Text(resume).textSelection(.enabled)}
+            Text(t.updated.formatted(date:.abbreviated,time:.shortened)).font(.caption).foregroundStyle(studioGrey)
+        }
+    }
+}
+struct DotsterApp:App {
+    @StateObject private var model=DotsterModel()
+    var body:some Scene {
+        WindowGroup("Dotster"){DotsterStage(model:model)}
+            .defaultSize(width:900,height:600)
+            .windowResizability(.contentMinSize)
+    }
+}
+@main struct DotsterEntry {
+    @MainActor static func main(){
+        umask(0o077)
+        let args=Array(CommandLine.arguments.dropFirst())
+        if args.first=="--cli"{
+            do{
+                let words=Array(args.dropFirst())
+                if words.isEmpty || words==["help"] || words==["--help"]{print(cliHelp)}
+                else if words==["self-test"]{print(try dotsterSelfTest())}
+                else{print(try runDotsterCLI(words,store:DotsterStore()))}
+            }catch{fputs("Ошибка: "+error.localizedDescription+"\n",stderr);exit(1)}
+        }else{
+            #if QA
+            if args.first=="--qa-render",args.count==2{
+                do{
+                    let model=DotsterModel()
+                    let renderer=ImageRenderer(content:DotsterStage(model:model).frame(width:900,height:600))
+                    guard let image=renderer.nsImage,let t=image.tiffRepresentation,let rep=NSBitmapImageRep(data:t),let bytes=rep.representation(using:.png,properties:[:]) else{throw DotsterError(text:"Render failed")}
+                    try bytes.write(to:URL(fileURLWithPath:args[1]));print("PASS: empty UI render")
+                }catch{fputs(error.localizedDescription+"\n",stderr);exit(1)}
+                return
+            }
+            #endif
+            DotsterApp.main()
+        }
+    }
+}
